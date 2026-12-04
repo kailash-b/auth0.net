@@ -1,0 +1,254 @@
+name: Test sdk-actions
+
+# FORK-ONLY smoke test for the shared actions in auth0/sdk-actions.
+# Do not merge upstream. Nothing here can publish to NuGet:
+#   - no job is granted `id-token: write`, so NuGet/login cannot obtain a key
+#   - the real nuget-release.yml is only called when the version tags already
+#     exist in this repo, so its publish and release steps are skipped
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  # A tag that must never exist, used for the negative tag-exists check
+  MISSING_TAG: sdk-actions-smoke-tag-that-does-not-exist
+
+jobs:
+  # Calls each shared action directly and checks its output, on both runners
+  # the .NET SDKs release on (auth0-oidc-client-net uses windows-2022).
+  smoke:
+    name: Smoke test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # ---------- get-version ----------
+      - id: version_root
+        uses: auth0/sdk-actions/common/get-version@4a61c444f394c6a03360045fbb61cdcdb458af4b # auth0/sdk-actions feat/common-sdk-actions (pre-v0.1.0)
+
+      - id: version_mgmt
+        uses: auth0/sdk-actions/common/get-version@4a61c444f394c6a03360045fbb61cdcdb458af4b # auth0/sdk-actions feat/common-sdk-actions (pre-v0.1.0)
+        with:
+          working-directory: src/Auth0.ManagementApi
+
+      - name: Assert get-version
+        shell: bash
+        env:
+          GOT_ROOT: ${{ steps.version_root.outputs.version }}
+          GOT_MGMT: ${{ steps.version_mgmt.outputs.version }}
+        run: |
+          set -euo pipefail
+          want_root="$(head -1 .version)"
+          want_mgmt="$(head -1 src/Auth0.ManagementApi/.version)"
+          [ "$GOT_ROOT" = "$want_root" ] || { echo "::error::get-version (default dir): expected '$want_root', got '$GOT_ROOT'"; exit 1; }
+          [ "$GOT_MGMT" = "$want_mgmt" ] || { echo "::error::get-version (working-directory): expected '$want_mgmt', got '$GOT_MGMT'"; exit 1; }
+          if [[ "$GOT_ROOT" == *$'\r' ]]; then echo "::warning::get-version output ends with a carriage return (CRLF .version file)"; fi
+          echo "get-version OK: root=$GOT_ROOT mgmt=$GOT_MGMT"
+
+      # ---------- get-prerelease ----------
+      - id: pre_stable
+        uses: auth0/sdk-actions/common/get-prerelease@4a61c444f394c6a03360045fbb61cdcdb458af4b # auth0/sdk-actions feat/common-sdk-actions (pre-v0.1.0)
+        with:
+          version: 1.2.3
+
+      - id: pre_beta
+        uses: auth0/sdk-actions/common/get-prerelease@4a61c444f394c6a03360045fbb61cdcdb458af4b # auth0/sdk-actions feat/common-sdk-actions (pre-v0.1.0)
+        with:
+          version: 1.2.3-beta.1
+
+      - id: pre_rc
+        uses: auth0/sdk-actions/common/get-prerelease@4a61c444f394c6a03360045fbb61cdcdb458af4b # auth0/sdk-actions feat/common-sdk-actions (pre-v0.1.0)
+        with:
+          version: 1.2.3-rc.1
+
+      - name: Assert get-prerelease
+        shell: bash
+        env:
+          STABLE: ${{ steps.pre_stable.outputs.prerelease }}
+          BETA: ${{ steps.pre_beta.outputs.prerelease }}
+          RC: ${{ steps.pre_rc.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          [ "$STABLE" = "false" ] || { echo "::error::get-prerelease 1.2.3: expected 'false', got '$STABLE'"; exit 1; }
+          [ "$BETA" = "true" ]    || { echo "::error::get-prerelease 1.2.3-beta.1: expected 'true', got '$BETA'"; exit 1; }
+          # Existing behaviour carried over unchanged: rc is not treated as a prerelease
+          [ "$RC" = "false" ]     || { echo "::error::get-prerelease 1.2.3-rc.1: expected 'false', got '$RC'"; exit 1; }
+          echo "get-prerelease OK"
+
+      # ---------- tag-exists ----------
+      - id: tag_candidate
+        name: Pick an existing tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$(git tag --sort=-creatordate | head -1)"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          if [ -z "$tag" ]; then echo "::warning::No tags in this repo; skipping the positive tag-exists check"; fi
+
+      - id: tag_present
+        if: steps.tag_candidate.outputs.tag != ''
+        uses: auth0/sdk-actions/common/tag-exists@4a61c444f394c6a03360045fbb61cdcdb458af4b # auth0/sdk-actions feat/common-sdk-actions (pre-v0.1.0)
+        with:
+          tag: ${{ steps.tag_candidate.outputs.tag }}
+          token: ${{ github.token }}
+
+      - id: tag_missing
+        uses: auth0/sdk-actions/common/tag-exists@4a61c444f394c6a03360045fbb61cdcdb458af4b # auth0/sdk-actions feat/common-sdk-actions (pre-v0.1.0)
+        with:
+          tag: ${{ env.MISSING_TAG }}
+          token: ${{ github.token }}
+
+      - name: Assert tag-exists
+        shell: bash
+        env:
+          CANDIDATE: ${{ steps.tag_candidate.outputs.tag }}
+          PRESENT: ${{ steps.tag_present.outputs.exists }}
+          MISSING: ${{ steps.tag_missing.outputs.exists }}
+        run: |
+          set -euo pipefail
+          if [ -n "$CANDIDATE" ]; then
+            [ "$PRESENT" = "true" ] || { echo "::error::tag-exists '$CANDIDATE': expected 'true', got '$PRESENT'"; exit 1; }
+          fi
+          [ "$MISSING" = "false" ] || { echo "::error::tag-exists '$MISSING_TAG': expected 'false', got '$MISSING'"; exit 1; }
+          echo "tag-exists OK"
+
+      # ---------- get-release-notes ----------
+      # Known historical release PR upstream (auth0/auth0.net#1138, head release/7.50.0)
+      - id: notes_found
+        uses: auth0/sdk-actions/common/get-release-notes@4a61c444f394c6a03360045fbb61cdcdb458af4b # auth0/sdk-actions feat/common-sdk-actions (pre-v0.1.0)
+        with:
+          version: 7.50.0
+          repo_owner: auth0
+          repo_name: auth0.net
+          token: ${{ github.token }}
+
+      # No matching PR: must return '' instead of failing (the null-safety fix)
+      - id: notes_missing
+        uses: auth0/sdk-actions/common/get-release-notes@4a61c444f394c6a03360045fbb61cdcdb458af4b # auth0/sdk-actions feat/common-sdk-actions (pre-v0.1.0)
+        with:
+          version: 0.0.0-sdk-actions-smoke
+          repo_owner: ${{ github.repository_owner }}
+          repo_name: ${{ github.event.repository.name }}
+          token: ${{ github.token }}
+
+      - name: Assert get-release-notes
+        shell: bash
+        env:
+          FOUND: ${{ steps.notes_found.outputs.release-notes }}
+          MISSING: ${{ steps.notes_missing.outputs.release-notes }}
+        run: |
+          set -euo pipefail
+          [ -n "$FOUND" ]   || { echo "::error::get-release-notes 7.50.0 (auth0/auth0.net): expected non-empty notes"; exit 1; }
+          [ -z "$MISSING" ] || { echo "::error::get-release-notes (no PR): expected '', got '${MISSING:0:80}'"; exit 1; }
+          echo "get-release-notes OK: found ${#FOUND} chars; missing case returned ''"
+
+  # Creates a DRAFT release (visible only to repo writers, no tag is created),
+  # checks it exists, then deletes it.
+  release-create:
+    name: release-create (draft)
+    needs: smoke
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      SMOKE_TAG: sdk-actions-smoke-${{ github.run_id }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: auth0/sdk-actions/common/release-create@4a61c444f394c6a03360045fbb61cdcdb458af4b # auth0/sdk-actions feat/common-sdk-actions (pre-v0.1.0)
+        with:
+          token: ${{ github.token }}
+          name: ${{ env.SMOKE_TAG }}
+          body: Smoke test for auth0/sdk-actions release-create. Safe to delete.
+          tag: ${{ env.SMOKE_TAG }}
+          commit: ${{ github.sha }}
+          draft: 'true'
+
+      - name: Assert draft release exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          is_draft="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${SMOKE_TAG}\") | .draft")"
+          [ "$is_draft" = "true" ] || { echo "::error::release-create: expected a draft release for '${SMOKE_TAG}', got '${is_draft}'"; exit 1; }
+          echo "release-create OK"
+
+      - name: Clean up draft release
+        if: always()
+        shell: bash
+        run: |
+          for id in $(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${SMOKE_TAG}\") | .id"); do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}" && echo "Deleted release ${id}"
+          done
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${SMOKE_TAG}" >/dev/null 2>&1 && echo "Deleted tag ${SMOKE_TAG}" || true
+
+  # Checks that the current version tags exist here. If they do, the real
+  # nuget-release.yml skips publish + release-create, so it is safe to run.
+  preflight:
+    name: Preflight (version tags present?)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tags-present: ${{ steps.check.outputs.present }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          core="$(head -1 .version)"
+          mgmt="mgmt-$(head -1 src/Auth0.ManagementApi/.version)"
+          present=true
+          for t in "$core" "$mgmt"; do
+            if ! git rev-parse -q --verify "refs/tags/${t}" >/dev/null; then
+              echo "::warning::Tag '${t}' is missing in this repo. Push it (git push origin ${t}) to run the real nuget-release.yml check."
+              present=false
+            fi
+          done
+          echo "present=${present}" >> "$GITHUB_OUTPUT"
+
+  # Runs the repo's real nuget-release.yml (now pointing at the shared actions)
+  # exactly as release.yml calls it. Because the tags exist, publish and
+  # release-create are skipped; get-release-notes runs against this fork,
+  # which has no release PRs, so it exercises the empty-result path.
+  nuget-release:
+    name: nuget-release.yml (${{ matrix.name }})
+    needs: [smoke, preflight]
+    if: needs.preflight.outputs.tags-present == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Auth0.Core + Auth0.AuthenticationApi
+            project-paths: "['src/Auth0.Core/Auth0.Core.csproj', 'src/Auth0.AuthenticationApi/Auth0.AuthenticationApi.csproj']"
+            working-directory: "./"
+            tag-prefix: ""
+          - name: Auth0.ManagementApi
+            project-paths: "['src/Auth0.ManagementApi/Auth0.ManagementApi.csproj']"
+            working-directory: "src/Auth0.ManagementApi"
+            tag-prefix: "mgmt-"
+    permissions:
+      contents: read # no id-token: write, so NuGet login is impossible
+    uses: ./.github/workflows/nuget-release.yml
+    with:
+      dotnet-version: 8.0.x
+      project-paths: ${{ matrix.project-paths }}
+      working-directory: ${{ matrix.working-directory }}
+      tag-prefix: ${{ matrix.tag-prefix }}
+    secrets:
+      nuget-user: ${{ secrets.NUGET_USER }} # not set in the fork; never used because publish is skipped
+      github-token: ${{ secrets.GITHUB_TOKEN }}
